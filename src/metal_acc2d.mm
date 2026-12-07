@@ -25,14 +25,17 @@ static const uint32_t kMaxTexDim = 16384u;
 static const int      kMaxBlurRadius = 64;
 
 enum {
-    SHADER_SOLID = 0,
-    SHADER_BLIT  = 1,
-    SHADER_MASK  = 2,
-    SHADER_COUNT = 3
+    SHADER_SOLID        = 0,
+    SHADER_BLIT         = 1,
+    SHADER_MASK         = 2,
+    SHADER_MASK_BLIT    = 3,
+    SHADER_COLOR_MATRIX = 4,
+    SHADER_PERSP_BLIT   = 5,
+    SHADER_COUNT        = 6
 };
 
 enum {
-    BLEND_COUNT = 6
+    BLEND_COUNT = 9
 };
 
 enum {
@@ -45,6 +48,29 @@ enum {
 struct VertexIn {
     simd_float2 pos_px;
     simd_float2 uv;
+};
+
+struct PerspVertexIn {
+    simd_float2 pos_px;
+    simd_float2 uv;
+    float       w_clip;
+    float       _pad;
+};
+
+struct MaskBlitVertexIn {
+    simd_float2 pos_px;
+    simd_float2 uv;
+    simd_float2 mask_uv;
+};
+
+struct ColorMatrixUniforms {
+    simd_float4 row0;
+    simd_float4 row1;
+    simd_float4 row2;
+    simd_float4 row3;
+    simd_float4 bias;
+    uint32_t    flags;
+    uint32_t    _pad[3];
 };
 
 struct DrawUniforms {
@@ -86,6 +112,8 @@ struct AsterMacosAcc2D {
     id<MTLCommandQueue>           queue;
     id<MTLLibrary>                library;
     id<MTLFunction>               fn_vert;
+    id<MTLFunction>               fn_vert_persp;
+    id<MTLFunction>               fn_vert_mask_blit;
     id<MTLFunction>               fn_frag[SHADER_COUNT];
     id<MTLRenderPipelineState>    pipelines[SHADER_COUNT][BLEND_COUNT][DST_FMT_COUNT];
     id<MTLComputePipelineState>   blur_h_pso;
@@ -255,7 +283,13 @@ static id<MTLRenderPipelineState> get_pipeline(AsterMacosAcc2D *drv,
     if (cached) return cached;
 
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-    desc.vertexFunction = drv->fn_vert;
+    if (shader_kind == SHADER_PERSP_BLIT) {
+        desc.vertexFunction = drv->fn_vert_persp;
+    } else if (shader_kind == SHADER_MASK_BLIT) {
+        desc.vertexFunction = drv->fn_vert_mask_blit;
+    } else {
+        desc.vertexFunction = drv->fn_vert;
+    }
     desc.fragmentFunction = drv->fn_frag[shader_kind];
 
     MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[0];
@@ -302,6 +336,33 @@ static id<MTLRenderPipelineState> get_pipeline(AsterMacosAcc2D *drv,
         att.destinationRGBBlendFactor = MTLBlendFactorOne;
         att.sourceAlphaBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
         att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        break;
+    case ASTER_2D_BLEND_PLUS_LIGHTER:
+        att.blendingEnabled = YES;
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorOne;
+        att.destinationRGBBlendFactor = MTLBlendFactorOne;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        break;
+    case ASTER_2D_BLEND_SCREEN:
+        att.blendingEnabled = YES;
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorOne;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        break;
+    case ASTER_2D_BLEND_MULTIPLY:
+        att.blendingEnabled = YES;
+        att.rgbBlendOperation = MTLBlendOperationAdd;
+        att.alphaBlendOperation = MTLBlendOperationAdd;
+        att.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         break;
     default:
         return nil;
@@ -411,7 +472,11 @@ static AsterStatus cb_query_caps(void *ctx, Aster2DCaps *out)
         ASTER_2D_CAP_MASK_A8_FILL |
         ASTER_2D_CAP_GAUSSIAN_BLUR |
         ASTER_2D_CAP_ASYNC_BATCH |
-        ASTER_2D_CAP_PRESENT;
+        ASTER_2D_CAP_PRESENT |
+        ASTER_2D_CAP_BLEND_MODES_EXT |
+        ASTER_2D_CAP_COLOR_MATRIX |
+        ASTER_2D_CAP_MASK_BLIT |
+        ASTER_2D_CAP_PERSPECTIVE;
 
     const uint32_t supported_fmts =
         ASTER_2D_FMT_ARGB8888_PREMUL |
@@ -1042,6 +1107,230 @@ static AsterStatus cb_blur(void *ctx, const Aster2DBlurOp *op)
     }
 }
 
+static AsterStatus cb_mask_blit(void *ctx, const Aster2DMaskBlitOp *op)
+{
+    @autoreleasepool {
+        AsterMacosAcc2D *drv = (AsterMacosAcc2D *)ctx;
+        if (!drv || !op) return ASTER_INVALID;
+        if (!op->src_rect.width || !op->src_rect.height ||
+            !op->mask_rect.width || !op->mask_rect.height ||
+            !op->dst_rect.width || !op->dst_rect.height) {
+            return ASTER_OK;
+        }
+        MetalSurfaceHandle *src = unwrap_surface(op->src);
+        MetalSurfaceHandle *mask = unwrap_surface(op->mask);
+        MetalSurfaceHandle *dst = unwrap_surface(op->dst);
+        if (!src || !mask || !dst) return ASTER_UNSUPPORTED;
+        if (mask->aster_format != ASTER_2D_FMT_A8) return ASTER_UNSUPPORTED;
+
+        MTLScissorRect scissor;
+        if (!compute_scissor(dst->width, dst->height, op->clip, &scissor)) {
+            return ASTER_OK;
+        }
+        id<MTLRenderPipelineState> pso = get_pipeline(drv, SHADER_MASK_BLIT, op->blend, dst->mtl_format);
+        if (!pso) return ASTER_UNSUPPORTED;
+
+        ensure_surface_for_gpu(src);
+        ensure_surface_for_gpu(mask);
+        ensure_surface_for_gpu(dst);
+
+        id<MTLRenderCommandEncoder> enc = ensure_render_encoder(drv, dst->texture);
+        if (!enc) return ASTER_IO;
+
+        float inv_sw = 1.0f / (float)src->width;
+        float inv_sh = 1.0f / (float)src->height;
+        float su0 = (float)op->src_rect.x * inv_sw;
+        float sv0 = (float)op->src_rect.y * inv_sh;
+        float su1 = (float)(op->src_rect.x + op->src_rect.width) * inv_sw;
+        float sv1 = (float)(op->src_rect.y + op->src_rect.height) * inv_sh;
+
+        float inv_mw = 1.0f / (float)mask->width;
+        float inv_mh = 1.0f / (float)mask->height;
+        float mu0 = (float)op->mask_rect.x * inv_mw;
+        float mv0 = (float)op->mask_rect.y * inv_mh;
+        float mu1 = (float)(op->mask_rect.x + op->mask_rect.width) * inv_mw;
+        float mv1 = (float)(op->mask_rect.y + op->mask_rect.height) * inv_mh;
+
+        float dx0 = (float)op->dst_rect.x;
+        float dy0 = (float)op->dst_rect.y;
+        float dx1 = dx0 + (float)op->dst_rect.width;
+        float dy1 = dy0 + (float)op->dst_rect.height;
+
+        MaskBlitVertexIn verts[4] = {
+            { { dx0, dy0 }, { su0, sv0 }, { mu0, mv0 } },
+            { { dx1, dy0 }, { su1, sv0 }, { mu1, mv0 } },
+            { { dx0, dy1 }, { su0, sv1 }, { mu0, mv1 } },
+            { { dx1, dy1 }, { su1, sv1 }, { mu1, mv1 } },
+        };
+
+        DrawUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.inv_dst_size = simd_make_float2(1.0f / (float)dst->width, 1.0f / (float)dst->height);
+        u.uv_min = simd_make_float2(su0 + 0.5f * inv_sw, sv0 + 0.5f * inv_sh);
+        u.uv_max = simd_make_float2(su1 - 0.5f * inv_sw, sv1 - 0.5f * inv_sh);
+        if (u.uv_min.x > u.uv_max.x) u.uv_min.x = u.uv_max.x = 0.5f * (su0 + su1);
+        if (u.uv_min.y > u.uv_max.y) u.uv_min.y = u.uv_max.y = 0.5f * (sv0 + sv1);
+        u.global_alpha = (float)op->global_alpha / 255.0f;
+        if (src->aster_format == ASTER_2D_FMT_XRGB8888) u.flags |= 1u;
+        else if (src->aster_format == ASTER_2D_FMT_ARGB8888_STRAIGHT) u.flags |= 2u;
+        if (dst->aster_format == ASTER_2D_FMT_XRGB8888 && op->blend == ASTER_2D_BLEND_SRC) u.flags |= 4u;
+
+        id<MTLSamplerState> src_samp = (op->sampling == ASTER_IMAGE_NEAREST) ? drv->sampler_nearest : drv->sampler_linear;
+        bool mask_1to1 = (op->mask_rect.width == op->dst_rect.width && op->mask_rect.height == op->dst_rect.height);
+        id<MTLSamplerState> mask_samp = mask_1to1 ? drv->sampler_nearest : drv->sampler_linear;
+
+        [enc setRenderPipelineState:pso];
+        [enc setScissorRect:scissor];
+        [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentTexture:src->texture atIndex:0];
+        [enc setFragmentTexture:mask->texture atIndex:1];
+        [enc setFragmentSamplerState:src_samp atIndex:0];
+        [enc setFragmentSamplerState:mask_samp atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        commit_if_not_batched(drv);
+        return ASTER_OK;
+    }
+}
+
+static AsterStatus cb_color_matrix(void *ctx, const Aster2DColorMatrixOp *op)
+{
+    @autoreleasepool {
+        AsterMacosAcc2D *drv = (AsterMacosAcc2D *)ctx;
+        if (!drv || !op) return ASTER_INVALID;
+        if (!op->src_rect.width || !op->src_rect.height ||
+            !op->dst_rect.width || !op->dst_rect.height) {
+            return ASTER_OK;
+        }
+        MetalSurfaceHandle *src = unwrap_surface(op->src);
+        MetalSurfaceHandle *dst = unwrap_surface(op->dst);
+        if (!src || !dst) return ASTER_UNSUPPORTED;
+
+        MTLScissorRect scissor;
+        if (!compute_scissor(dst->width, dst->height, NULL, &scissor)) return ASTER_OK;
+        id<MTLRenderPipelineState> pso = get_pipeline(drv, SHADER_COLOR_MATRIX, ASTER_2D_BLEND_SRC, dst->mtl_format);
+        if (!pso) return ASTER_UNSUPPORTED;
+
+        ensure_surface_for_gpu(src);
+        ensure_surface_for_gpu(dst);
+
+        id<MTLRenderCommandEncoder> enc = ensure_render_encoder(drv, dst->texture);
+        if (!enc) return ASTER_IO;
+
+        float inv_sw = 1.0f / (float)src->width;
+        float inv_sh = 1.0f / (float)src->height;
+        float su0 = (float)op->src_rect.x * inv_sw;
+        float sv0 = (float)op->src_rect.y * inv_sh;
+        float su1 = (float)(op->src_rect.x + op->src_rect.width) * inv_sw;
+        float sv1 = (float)(op->src_rect.y + op->src_rect.height) * inv_sh;
+
+        float dx0 = (float)op->dst_rect.x;
+        float dy0 = (float)op->dst_rect.y;
+        float dx1 = dx0 + (float)op->dst_rect.width;
+        float dy1 = dy0 + (float)op->dst_rect.height;
+
+        VertexIn verts[4] = {
+            { { dx0, dy0 }, { su0, sv0 } },
+            { { dx1, dy0 }, { su1, sv0 } },
+            { { dx0, dy1 }, { su0, sv1 } },
+            { { dx1, dy1 }, { su1, sv1 } },
+        };
+
+        DrawUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.inv_dst_size = simd_make_float2(1.0f / (float)dst->width, 1.0f / (float)dst->height);
+        u.uv_min = simd_make_float2(su0 + 0.5f * inv_sw, sv0 + 0.5f * inv_sh);
+        u.uv_max = simd_make_float2(su1 - 0.5f * inv_sw, sv1 - 0.5f * inv_sh);
+        if (u.uv_min.x > u.uv_max.x) u.uv_min.x = u.uv_max.x = 0.5f * (su0 + su1);
+        if (u.uv_min.y > u.uv_max.y) u.uv_min.y = u.uv_max.y = 0.5f * (sv0 + sv1);
+
+        ColorMatrixUniforms cm;
+        memset(&cm, 0, sizeof(cm));
+        cm.row0 = simd_make_float4(op->matrix[0],  op->matrix[1],  op->matrix[2],  op->matrix[3]);
+        cm.row1 = simd_make_float4(op->matrix[5],  op->matrix[6],  op->matrix[7],  op->matrix[8]);
+        cm.row2 = simd_make_float4(op->matrix[10], op->matrix[11], op->matrix[12], op->matrix[13]);
+        cm.row3 = simd_make_float4(op->matrix[15], op->matrix[16], op->matrix[17], op->matrix[18]);
+        cm.bias = simd_make_float4(op->matrix[4],  op->matrix[9],  op->matrix[14], op->matrix[19]);
+        if (src->aster_format == ASTER_2D_FMT_XRGB8888) cm.flags |= 1u;
+        if (dst->aster_format == ASTER_2D_FMT_XRGB8888) cm.flags |= 2u;
+
+        bool exact_1to1 = (op->src_rect.width == op->dst_rect.width && op->src_rect.height == op->dst_rect.height);
+        [enc setRenderPipelineState:pso];
+        [enc setScissorRect:scissor];
+        [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBytes:&cm length:sizeof(cm) atIndex:1];
+        [enc setFragmentTexture:src->texture atIndex:0];
+        [enc setFragmentSamplerState:(exact_1to1 ? drv->sampler_nearest : drv->sampler_linear) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        commit_if_not_batched(drv);
+        return ASTER_OK;
+    }
+}
+
+static AsterStatus cb_persp_blit(void *ctx, const Aster2DPerspBlitOp *op)
+{
+    @autoreleasepool {
+        AsterMacosAcc2D *drv = (AsterMacosAcc2D *)ctx;
+        if (!drv || !op) return ASTER_INVALID;
+        if (!op->src_rect.width || !op->src_rect.height) return ASTER_OK;
+        MetalSurfaceHandle *src = unwrap_surface(op->src);
+        MetalSurfaceHandle *dst = unwrap_surface(op->dst);
+        if (!src || !dst) return ASTER_UNSUPPORTED;
+
+        MTLScissorRect scissor;
+        if (!compute_scissor(dst->width, dst->height, op->clip, &scissor)) return ASTER_OK;
+        id<MTLRenderPipelineState> pso = get_pipeline(drv, SHADER_PERSP_BLIT, op->blend, dst->mtl_format);
+        if (!pso) return ASTER_UNSUPPORTED;
+
+        ensure_surface_for_gpu(src);
+        ensure_surface_for_gpu(dst);
+
+        id<MTLRenderCommandEncoder> enc = ensure_render_encoder(drv, dst->texture);
+        if (!enc) return ASTER_IO;
+
+        float inv_sw = 1.0f / (float)src->width;
+        float inv_sh = 1.0f / (float)src->height;
+        float su0 = (float)op->src_rect.x * inv_sw;
+        float sv0 = (float)op->src_rect.y * inv_sh;
+        float su1 = (float)(op->src_rect.x + op->src_rect.width) * inv_sw;
+        float sv1 = (float)(op->src_rect.y + op->src_rect.height) * inv_sh;
+
+        PerspVertexIn verts[4] = {
+            { { op->dst_xy[0], op->dst_xy[1] }, { su0, sv0 }, op->dst_w[0], 0.0f },
+            { { op->dst_xy[2], op->dst_xy[3] }, { su1, sv0 }, op->dst_w[1], 0.0f },
+            { { op->dst_xy[4], op->dst_xy[5] }, { su0, sv1 }, op->dst_w[2], 0.0f },
+            { { op->dst_xy[6], op->dst_xy[7] }, { su1, sv1 }, op->dst_w[3], 0.0f },
+        };
+
+        DrawUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.inv_dst_size = simd_make_float2(1.0f / (float)dst->width, 1.0f / (float)dst->height);
+        u.uv_min = simd_make_float2(su0 + 0.5f * inv_sw, sv0 + 0.5f * inv_sh);
+        u.uv_max = simd_make_float2(su1 - 0.5f * inv_sw, sv1 - 0.5f * inv_sh);
+        if (u.uv_min.x > u.uv_max.x) u.uv_min.x = u.uv_max.x = 0.5f * (su0 + su1);
+        if (u.uv_min.y > u.uv_max.y) u.uv_min.y = u.uv_max.y = 0.5f * (sv0 + sv1);
+        u.global_alpha = (float)op->global_alpha / 255.0f;
+        if (src->aster_format == ASTER_2D_FMT_XRGB8888) u.flags |= 1u;
+        else if (src->aster_format == ASTER_2D_FMT_ARGB8888_STRAIGHT) u.flags |= 2u;
+        if (dst->aster_format == ASTER_2D_FMT_XRGB8888 && op->blend == ASTER_2D_BLEND_SRC) u.flags |= 4u;
+
+        id<MTLSamplerState> samp = (op->sampling == ASTER_IMAGE_NEAREST) ? drv->sampler_nearest : drv->sampler_linear;
+        [enc setRenderPipelineState:pso];
+        [enc setScissorRect:scissor];
+        [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentTexture:src->texture atIndex:0];
+        [enc setFragmentSamplerState:samp atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        commit_if_not_batched(drv);
+        return ASTER_OK;
+    }
+}
+
 static AsterStatus cb_present(void *ctx, const Aster2DPresentOp *op)
 {
     @autoreleasepool {
@@ -1164,12 +1453,17 @@ AsterMacosAcc2D *aster_macos_acc2d_create(const AsterMacosAcc2DConfig *config)
         }
 
         id<MTLFunction> fn_vert = [lib newFunctionWithName:@"aster_2d_vert"];
+        id<MTLFunction> fn_vert_persp = [lib newFunctionWithName:@"aster_2d_vert_persp"];
+        id<MTLFunction> fn_vert_mask_blit = [lib newFunctionWithName:@"aster_2d_vert_mask_blit"];
         id<MTLFunction> fn_solid = [lib newFunctionWithName:@"aster_2d_frag_solid"];
         id<MTLFunction> fn_blit = [lib newFunctionWithName:@"aster_2d_frag_blit"];
         id<MTLFunction> fn_mask = [lib newFunctionWithName:@"aster_2d_frag_mask"];
+        id<MTLFunction> fn_mask_blit = [lib newFunctionWithName:@"aster_2d_frag_mask_blit"];
+        id<MTLFunction> fn_color_matrix = [lib newFunctionWithName:@"aster_2d_frag_color_matrix"];
         id<MTLFunction> fn_blur_h = [lib newFunctionWithName:@"aster_2d_blur_h"];
         id<MTLFunction> fn_blur_v = [lib newFunctionWithName:@"aster_2d_blur_v"];
-        if (!fn_vert || !fn_solid || !fn_blit || !fn_mask || !fn_blur_h || !fn_blur_v) {
+        if (!fn_vert || !fn_vert_persp || !fn_vert_mask_blit || !fn_solid || !fn_blit ||
+            !fn_mask || !fn_mask_blit || !fn_color_matrix || !fn_blur_h || !fn_blur_v) {
             return NULL;
         }
 
@@ -1199,9 +1493,14 @@ AsterMacosAcc2D *aster_macos_acc2d_create(const AsterMacosAcc2DConfig *config)
         drv->queue = queue;
         drv->library = lib;
         drv->fn_vert = fn_vert;
+        drv->fn_vert_persp = fn_vert_persp;
+        drv->fn_vert_mask_blit = fn_vert_mask_blit;
         drv->fn_frag[SHADER_SOLID] = fn_solid;
         drv->fn_frag[SHADER_BLIT] = fn_blit;
         drv->fn_frag[SHADER_MASK] = fn_mask;
+        drv->fn_frag[SHADER_MASK_BLIT] = fn_mask_blit;
+        drv->fn_frag[SHADER_COLOR_MATRIX] = fn_color_matrix;
+        drv->fn_frag[SHADER_PERSP_BLIT] = fn_blit;
         drv->blur_h_pso = blur_h_pso;
         drv->blur_v_pso = blur_v_pso;
         drv->sampler_nearest = samp_near;
@@ -1260,6 +1559,9 @@ Aster2DAccelerator aster_macos_acc2d_accelerator(AsterMacosAcc2D *drv)
     acc.mask_fill = cb_mask_fill;
     acc.blur = cb_blur;
     acc.present = cb_present;
+    acc.mask_blit = cb_mask_blit;
+    acc.color_matrix = cb_color_matrix;
+    acc.persp_blit = cb_persp_blit;
     return acc;
 }
 

@@ -82,6 +82,10 @@ static void test_caps_and_surface_lifecycle(AsterMacosAcc2D *drv, const Aster2DA
     CHECK((caps.op_caps & ASTER_2D_CAP_BLEND_PREMUL_SRCOVER) != 0u, "premul blend cap");
     CHECK((caps.op_caps & ASTER_2D_CAP_MASK_A8_FILL) != 0u, "mask fill cap");
     CHECK((caps.op_caps & ASTER_2D_CAP_GAUSSIAN_BLUR) != 0u, "blur cap");
+    CHECK((caps.op_caps & ASTER_2D_CAP_BLEND_MODES_EXT) != 0u, "ext blend cap");
+    CHECK((caps.op_caps & ASTER_2D_CAP_COLOR_MATRIX) != 0u, "color matrix cap");
+    CHECK((caps.op_caps & ASTER_2D_CAP_MASK_BLIT) != 0u, "mask blit cap");
+    CHECK((caps.op_caps & ASTER_2D_CAP_PERSPECTIVE) != 0u, "perspective cap");
 
     Aster2DSurface s;
     CHECK(acc->alloc_surface(acc->context, 128, 64, ASTER_2D_FMT_ARGB8888_PREMUL,
@@ -280,6 +284,109 @@ static void test_gaussian_blur(const Aster2DAccelerator *acc)
     acc->free_surface(acc->context, &dst);
 }
 
+static void test_extended_blend_modes(const Aster2DAccelerator *acc)
+{
+    Aster2DSurface dst;
+    CHECK(acc->alloc_surface(acc->context, 32, 32, ASTER_2D_FMT_ARGB8888_PREMUL,
+                             ASTER_2D_USAGE_TARGET, &dst) == ASTER_OK, "alloc ext blend dst");
+
+    /* 1. PLUS_LIGHTER: (100, 150, 200) + (100, 150, 100) = (200, 255, 255) */
+    Aster2DFillOp base = { .dst = &dst, .rect = {0, 0, 32, 32}, .color = {100, 150, 200, 255}, .blend = ASTER_2D_BLEND_SRC };
+    Aster2DFillOp add  = { .dst = &dst, .rect = {0, 0, 10, 32}, .color = {100, 150, 100, 255}, .blend = ASTER_2D_BLEND_PLUS_LIGHTER };
+    /* 2. SCREEN: 1 - (1 - 100/255)*(1 - 128/255) ~= 178, 203, 228 */
+    Aster2DFillOp scr  = { .dst = &dst, .rect = {10, 0, 10, 32}, .color = {128, 128, 128, 255}, .blend = ASTER_2D_BLEND_SCREEN };
+    /* 3. MULTIPLY: (100, 150, 200) * (128/255) ~= (50, 75, 100) */
+    Aster2DFillOp mul  = { .dst = &dst, .rect = {20, 0, 12, 32}, .color = {128, 128, 128, 255}, .blend = ASTER_2D_BLEND_MULTIPLY };
+
+    CHECK(acc->begin_batch(acc->context) == ASTER_OK, "ext blend begin");
+    CHECK(acc->fill_rect(acc->context, &base) == ASTER_OK, "ext blend base");
+    CHECK(acc->fill_rect(acc->context, &add) == ASTER_OK, "ext blend plus_lighter");
+    CHECK(acc->fill_rect(acc->context, &scr) == ASTER_OK, "ext blend screen");
+    CHECK(acc->fill_rect(acc->context, &mul) == ASTER_OK, "ext blend multiply");
+    CHECK(acc->submit_batch(acc->context) == ASTER_OK, "ext blend submit");
+    CHECK(acc->sync_for_cpu(acc->context, &dst, NULL) == ASTER_OK, "ext blend sync");
+
+    CHECK(max_channel_diff(read_px(&dst, 5, 16), pack_argb(255, 200, 255, 255)) <= 2, "PLUS_LIGHTER pixel");
+    CHECK(max_channel_diff(read_px(&dst, 15, 16), pack_argb(255, 178, 203, 228)) <= 2, "SCREEN pixel");
+    CHECK(max_channel_diff(read_px(&dst, 25, 16), pack_argb(255, 50, 75, 100)) <= 2, "MULTIPLY pixel");
+
+    acc->free_surface(acc->context, &dst);
+}
+
+static void test_color_matrix_and_mask_blit_and_persp(const Aster2DAccelerator *acc)
+{
+    Aster2DSurface src, mid, mask, dst;
+    CHECK(acc->alloc_surface(acc->context, 32, 32, ASTER_2D_FMT_ARGB8888_PREMUL, ASTER_2D_USAGE_IMAGE, &src) == ASTER_OK, "alloc src");
+    CHECK(acc->alloc_surface(acc->context, 32, 32, ASTER_2D_FMT_ARGB8888_PREMUL, ASTER_2D_USAGE_TARGET, &mid) == ASTER_OK, "alloc mid");
+    CHECK(acc->alloc_surface(acc->context, 32, 32, ASTER_2D_FMT_A8, ASTER_2D_USAGE_MASK, &mask) == ASTER_OK, "alloc mask");
+    CHECK(acc->alloc_surface(acc->context, 64, 64, ASTER_2D_FMT_ARGB8888_PREMUL, ASTER_2D_USAGE_TARGET, &dst) == ASTER_OK, "alloc dst");
+
+    /* Fill src with solid red (255, 40, 20) */
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x)
+            write_px(&src, x, y, pack_argb(255, 255, 40, 20));
+    CHECK(acc->sync_for_hw(acc->context, &src, NULL) == ASTER_OK, "sync src");
+
+    /* 1. Color matrix: invert RGB -> (0, 215, 235) */
+    Aster2DColorMatrixOp cm = {
+        .src = &src, .src_rect = {0, 0, 32, 32},
+        .dst = &mid, .dst_rect = {0, 0, 32, 32},
+        .matrix = {
+            -1.0f,  0.0f,  0.0f, 0.0f, 1.0f,
+             0.0f, -1.0f,  0.0f, 0.0f, 1.0f,
+             0.0f,  0.0f, -1.0f, 0.0f, 1.0f,
+             0.0f,  0.0f,  0.0f, 1.0f, 0.0f
+        }
+    };
+    CHECK(acc->color_matrix(acc->context, &cm) == ASTER_OK, "color_matrix invert");
+    CHECK(acc->sync_for_cpu(acc->context, &mid, NULL) == ASTER_OK, "sync mid");
+    CHECK(max_channel_diff(read_px(&mid, 16, 16), pack_argb(255, 0, 215, 235)) <= 2, "color_matrix inverted pixel");
+
+    /* 2. Mask blit: left half mask=0, right half mask=255 onto black dst */
+    for (uint32_t y = 0; y < 32; ++y) {
+        uint8_t *row = (uint8_t *)mask.vaddr + (size_t)y * mask.stride_bytes;
+        for (uint32_t x = 0; x < 32; ++x) row[x] = (x < 16) ? 0u : 255u;
+    }
+    CHECK(acc->sync_for_hw(acc->context, &mask, NULL) == ASTER_OK, "sync mask");
+
+    Aster2DFillOp clr = { .dst = &dst, .rect = {0, 0, 64, 64}, .color = {10, 10, 10, 255}, .blend = ASTER_2D_BLEND_SRC };
+    CHECK(acc->fill_rect(acc->context, &clr) == ASTER_OK, "clear dst");
+
+    Aster2DMaskBlitOp mb = {
+        .src = &mid, .src_rect = {0, 0, 32, 32},
+        .mask = &mask, .mask_rect = {0, 0, 32, 32},
+        .dst = &dst, .dst_rect = {0, 0, 32, 32},
+        .clip = NULL, .blend = ASTER_2D_BLEND_SRC_OVER_PREMUL,
+        .global_alpha = 255, .sampling = ASTER_IMAGE_NEAREST
+    };
+    CHECK(acc->mask_blit(acc->context, &mb) == ASTER_OK, "mask_blit");
+    CHECK(acc->sync_for_cpu(acc->context, &dst, NULL) == ASTER_OK, "sync mask_blit dst");
+    CHECK(max_channel_diff(read_px(&dst, 4, 16), pack_argb(255, 10, 10, 10)) <= 2, "mask_blit left untouched");
+    CHECK(max_channel_diff(read_px(&dst, 24, 16), pack_argb(255, 0, 215, 235)) <= 2, "mask_blit right painted");
+
+    /* 3. Perspective quad blit: trapezoid narrower at top [20..44] than bottom [4..60] */
+    CHECK(acc->fill_rect(acc->context, &clr) == ASTER_OK, "clear persp dst");
+    Aster2DPerspBlitOp pb = {
+        .src = &src, .src_rect = {0, 0, 32, 32},
+        .dst = &dst,
+        .dst_xy = { 20.0f, 8.0f,  44.0f, 8.0f,  60.0f, 56.0f,  4.0f, 56.0f },
+        .dst_w  = { 1.3f, 1.3f, 0.8f, 0.8f },
+        .clip = NULL, .blend = ASTER_2D_BLEND_SRC_OVER_PREMUL,
+        .global_alpha = 255, .sampling = ASTER_IMAGE_BILINEAR
+    };
+    CHECK(acc->persp_blit(acc->context, &pb) == ASTER_OK, "persp_blit trapezoid");
+    CHECK(acc->sync_for_cpu(acc->context, &dst, NULL) == ASTER_OK, "sync persp dst");
+    /* Center is inside trapezoid -> red; top-left corner (8, 10) is outside -> bg (10,10,10); bottom-left (10, 52) is inside -> red */
+    CHECK(max_channel_diff(read_px(&dst, 32, 32), pack_argb(255, 255, 40, 20)) <= 3, "persp center red");
+    CHECK(max_channel_diff(read_px(&dst, 8, 10),  pack_argb(255, 10, 10, 10)) <= 2, "persp top-left outside");
+    CHECK(max_channel_diff(read_px(&dst, 10, 52), pack_argb(255, 255, 40, 20)) <= 3, "persp bottom-left inside");
+
+    acc->free_surface(acc->context, &src);
+    acc->free_surface(acc->context, &mid);
+    acc->free_surface(acc->context, &mask);
+    acc->free_surface(acc->context, &dst);
+}
+
 int main(void)
 {
     AsterMacosAcc2D *drv = aster_macos_acc2d_create(NULL);
@@ -298,6 +405,8 @@ int main(void)
     test_blit_transform_and_global_alpha(&acc);
     test_a8_mask_fill(&acc);
     test_gaussian_blur(&acc);
+    test_extended_blend_modes(&acc);
+    test_color_matrix_and_mask_blit_and_persp(&acc);
 
     printf("[aster-macos-acc2d] peak_surface_bytes=%zu failures=%d\n",
            aster_macos_acc2d_peak_surface_bytes(drv), g_failures);

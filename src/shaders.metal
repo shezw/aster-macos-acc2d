@@ -16,6 +16,30 @@ struct VertexIn {
 struct VertexOut {
     float4 position [[position]];
     float2 uv;
+    float2 mask_uv;
+};
+
+struct PerspVertexIn {
+    float2 pos_px;
+    float2 uv;
+    float  w_clip;
+    float  _pad;
+};
+
+struct MaskBlitVertexIn {
+    float2 pos_px;
+    float2 uv;
+    float2 mask_uv;
+};
+
+struct ColorMatrixUniforms {
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    float4 row3;
+    float4 bias;
+    uint   flags; /* bit0: src_opaque, bit1: dst_opaque */
+    uint3  _pad;
 };
 
 struct DrawUniforms {
@@ -36,6 +60,32 @@ vertex VertexOut aster_2d_vert(const device VertexIn *verts [[buffer(0)]],
     float2 p = verts[vid].pos_px * u.inv_dst_size;
     out.position = float4(p.x * 2.0f - 1.0f, 1.0f - p.y * 2.0f, 0.0f, 1.0f);
     out.uv = verts[vid].uv;
+    out.mask_uv = float2(0.0f);
+    return out;
+}
+
+vertex VertexOut aster_2d_vert_persp(const device PerspVertexIn *verts [[buffer(0)]],
+                                     constant DrawUniforms &u [[buffer(1)]],
+                                     uint vid [[vertex_id]])
+{
+    VertexOut out;
+    float2 p = verts[vid].pos_px * u.inv_dst_size;
+    float w = max(verts[vid].w_clip, 1e-5f);
+    out.position = float4((p.x * 2.0f - 1.0f) * w, (1.0f - p.y * 2.0f) * w, 0.0f, w);
+    out.uv = verts[vid].uv;
+    out.mask_uv = float2(0.0f);
+    return out;
+}
+
+vertex VertexOut aster_2d_vert_mask_blit(const device MaskBlitVertexIn *verts [[buffer(0)]],
+                                         constant DrawUniforms &u [[buffer(1)]],
+                                         uint vid [[vertex_id]])
+{
+    VertexOut out;
+    float2 p = verts[vid].pos_px * u.inv_dst_size;
+    out.position = float4(p.x * 2.0f - 1.0f, 1.0f - p.y * 2.0f, 0.0f, 1.0f);
+    out.uv = verts[vid].uv;
+    out.mask_uv = verts[vid].mask_uv;
     return out;
 }
 
@@ -81,6 +131,49 @@ fragment float4 aster_2d_frag_mask(VertexOut in [[stage_in]],
         c.a = 1.0f;
     }
     return c;
+}
+
+fragment float4 aster_2d_frag_mask_blit(VertexOut in [[stage_in]],
+                                        constant DrawUniforms &u [[buffer(0)]],
+                                        texture2d<float> src_tex [[texture(0)]],
+                                        texture2d<float> mask_tex [[texture(1)]],
+                                        sampler src_samp [[sampler(0)]],
+                                        sampler mask_samp [[sampler(1)]])
+{
+    float2 uv = clamp(in.uv, u.uv_min, u.uv_max);
+    float4 c = src_tex.sample(src_samp, uv);
+    if ((u.flags & 1u) != 0u) {
+        c.a = 1.0f;
+    } else if ((u.flags & 2u) != 0u) {
+        c.rgb *= c.a;
+    }
+    float cov = mask_tex.sample(mask_samp, clamp(in.mask_uv, float2(0.0f), float2(1.0f))).r;
+    c *= (u.global_alpha * cov);
+    if ((u.flags & 4u) != 0u) {
+        c.a = 1.0f;
+    }
+    return c;
+}
+
+fragment float4 aster_2d_frag_color_matrix(VertexOut in [[stage_in]],
+                                           constant DrawUniforms &u [[buffer(0)]],
+                                           constant ColorMatrixUniforms &cm [[buffer(1)]],
+                                           texture2d<float> src_tex [[texture(0)]],
+                                           sampler samp [[sampler(0)]])
+{
+    float2 uv = clamp(in.uv, u.uv_min, u.uv_max);
+    float4 s = src_tex.sample(samp, uv);
+    if ((cm.flags & 1u) != 0u) s.a = 1.0f;
+    float4 straight = (s.a > 1e-5f) ? float4(s.rgb / s.a, s.a) : float4(0.0f);
+    float4 out_s;
+    out_s.r = dot(cm.row0, straight) + cm.bias.r;
+    out_s.g = dot(cm.row1, straight) + cm.bias.g;
+    out_s.b = dot(cm.row2, straight) + cm.bias.b;
+    out_s.a = dot(cm.row3, straight) + cm.bias.a;
+    out_s = clamp(out_s, 0.0f, 1.0f);
+    float4 premul = float4(out_s.rgb * out_s.a, out_s.a);
+    if ((cm.flags & 2u) != 0u) premul.a = 1.0f;
+    return premul;
 }
 
 struct BlurUniforms {
